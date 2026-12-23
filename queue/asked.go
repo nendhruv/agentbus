@@ -502,9 +502,10 @@ func agentName(sp Spec) string {
 // MaxResultReply bounds the reply a delivered result quotes, in bytes.
 const MaxResultReply = 8 << 10
 
-// MaxResultFiles bounds the changed files and findings a delivered result
-// lists.
-const MaxResultFiles = 50
+// MaxResultFiles bounds the lines a delivered result lists the changed files
+// in. A list of more files is folded to fit (workspace.Fold): of the last 400
+// commits here on 2026-12-23, four in five changed no more than this.
+const MaxResultFiles = 20
 
 // MaxResultLine bounds one listed line of a delivered result (a finding's
 // summary, a path, an error), in bytes.
@@ -576,15 +577,25 @@ func ResultPrompt(j Job, c *workspace.Changes, reply string, ran time.Duration, 
 	}
 	b.WriteString(unreachedLine(j))
 	if c != nil {
-		fmt.Fprintf(&b, "Changed files: %d\n", c.Count)
-		for i, f := range c.Files {
-			if i == MaxResultFiles {
-				b.WriteString("- (more; the list stops here)\n")
-				break
+		lines, rest := workspace.Fold(c.Files, MaxResultFiles, !c.Truncated)
+		fmt.Fprintf(&b, "Changed files: %d", c.Count)
+		if len(c.Files) > MaxResultFiles {
+			// A list that was cut is cut in the record too, which the route
+			// reads.
+			listed := "each file"
+			if c.Truncated {
+				listed = fmt.Sprintf("the first %d files", len(c.Files))
 			}
-			fmt.Fprintf(&b, "- %s (%s)\n", short(f.Path), short(f.Change))
+			fmt.Fprintf(&b, " (folders with many are one line; GET /api/v0/turns/%s/changes lists %s)", j.Turn, listed)
 		}
-		if c.Truncated && len(c.Files) <= MaxResultFiles {
+		b.WriteString("\n")
+		for _, l := range lines {
+			fmt.Fprintf(&b, "- %s\n", l.Text(short))
+		}
+		if rest.Files > 0 {
+			fmt.Fprintf(&b, "- %s\n", rest.Text(short))
+		}
+		if c.Truncated {
 			b.WriteString("- (more; the list stops here)\n")
 		}
 	}

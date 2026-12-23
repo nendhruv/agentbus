@@ -90,6 +90,8 @@ hex digits), from `GET /api/v0/workspaces`.
 Do not wait for work you ask for. Start it, say so, and end your turn. **Each result comes back
 to your session as a later turn**, whose prompt starts `[AgentBus] This message is from AgentBus`.
 It names the agent, the turn, its state, the changed files, and the reply. A review's findings are in its reply.
+When many files changed, a folder with many is one line, with its counts; `GET /api/v0/turns/T/changes`
+lists them file by file, the first 1,000 at most.
 A turn that fails because the model's vendor could not be reached is continued in its own session
 when it can be (origin `retry`), up to a limit, and you hear once: the result when it is done, or a
 line saying the tries stopped.

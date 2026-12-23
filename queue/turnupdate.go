@@ -260,8 +260,12 @@ type folderMove struct {
 	exact bool
 }
 
+// movedLines is how many files or folders the note of a moved folder names.
+const movedLines = 3
+
 // folderMovedText is the note an apply gives a turn on folder p of the
-// turn's workspace: p's files are named as the turn's copy holds them.
+// turn's workspace: p's files are named as the turn's copy holds them, folded
+// (workspace.Fold) when they are many.
 func folderMovedText(p workspace.Place, m folderMove) string {
 	folder := "Your folder"
 	if p.Name != "" {
@@ -278,16 +282,20 @@ func folderMovedText(p workspace.Place, m folderMove) string {
 	case m.count == 1:
 		n = "1 file"
 	}
-	shown := m.files
-	if len(shown) > 3 {
-		shown = shown[:3]
+	// An apply's list says no file's kind of change, so the lines count files
+	// only.
+	files := make([]workspace.Change, len(m.files))
+	for i, f := range m.files {
+		files[i].Path = f
 	}
-	named := make([]string, len(shown))
-	for i, f := range shown {
-		named[i] = p.Prefix() + f
+	whole := m.exact && m.count == len(files)
+	lines, rest := workspace.Fold(files, movedLines, whole)
+	named := make([]string, len(lines))
+	for i, l := range lines {
+		named[i] = p.Prefix() + l.Text(func(s string) string { return s })
 	}
 	list := strings.Join(named, ", ")
-	if m.count > len(shown) || !m.exact {
+	if rest.Files > 0 || !whole {
 		list += ", ..."
 	}
 	return folder + " changed: " + n + " (" + list + ")." + ask
