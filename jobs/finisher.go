@@ -36,13 +36,43 @@ type finisher struct {
 	wake chan struct{}
 
 	mu     sync.Mutex
-	passes int            // passes ended
-	passed chan struct{}  // closed when a pass ends
-	failed map[string]int // attempt → the pass whose write of it failed
+	passes int                   // passes ended
+	passed chan struct{}         // closed when a pass ends
+	failed map[string]int        // attempt → the pass whose write of it failed
+	asked  map[string]*endAnswer // attempt → what its finish routes wait for (expect)
+}
+
+// endAnswer is the job a pass ended, for the finish routes that wait for it.
+type endAnswer struct {
+	waits int        // the routes that wait
+	job   *queue.Job // as End left it, once it has
+}
+
+// expect has the finisher keep, for await, the job as attempt's end leaves
+// it, until done is called. A finish route calls it before it saves the
+// finish: whoever waited for the job may drop it the moment it has ended
+// (queue.DropPreview), so the job read after that can be gone, and a runner
+// whose finish was taken would hear "not found".
+func (f *finisher) expect(attempt string) (done func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	a := f.asked[attempt]
+	if a == nil {
+		a = &endAnswer{}
+		f.asked[attempt] = a
+	}
+	a.waits++
+	return func() {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if a.waits--; a.waits == 0 {
+			delete(f.asked, attempt)
+		}
+	}
 }
 
 func newFinisher(q *queue.Queue, rec Recorder) *finisher {
-	return &finisher{q: q, rec: rec, wake: make(chan struct{}, 1), passed: make(chan struct{}), failed: map[string]int{}}
+	return &finisher{q: q, rec: rec, wake: make(chan struct{}, 1), passed: make(chan struct{}), failed: map[string]int{}, asked: map[string]*endAnswer{}}
 }
 
 // poke asks for a pass soon.
@@ -88,9 +118,16 @@ func (f *finisher) pass() {
 			break
 		}
 		for _, a := range list {
-			if _, err := endAccepted(f.rec, f.q, a); err != nil {
+			j, err := endAccepted(f.rec, f.q, a)
+			if err != nil {
 				failed[a.Attempt] = true // tried again next pass
+				continue
 			}
+			f.mu.Lock()
+			if w := f.asked[a.Attempt]; w != nil {
+				w.job = &j
+			}
+			f.mu.Unlock()
 		}
 		if len(list) < finishPage {
 			break
@@ -115,6 +152,7 @@ func (f *finisher) pass() {
 // await waits until the finisher has ended attempt's job (team, id), and
 // answers it: errOutcome when a pass that began after this call could not
 // write its outcome, errFinishing when ctx ended first (the caller left).
+// The caller asked for it first (expect).
 func (f *finisher) await(ctx context.Context, team, id, attempt string) (queue.Job, error) {
 	f.mu.Lock()
 	after := f.passes + 1 // a pass that has begun may have read before the save
@@ -122,7 +160,14 @@ func (f *finisher) await(ctx context.Context, team, id, attempt string) (queue.J
 	for {
 		f.mu.Lock()
 		ch, passes, bad := f.passed, f.passes, f.failed[attempt]
+		var ended *queue.Job
+		if w := f.asked[attempt]; w != nil {
+			ended = w.job
+		}
 		f.mu.Unlock()
+		if ended != nil {
+			return *ended, nil
+		}
 		if passes > after {
 			j, err := f.q.Get(team, id)
 			if err != nil {
