@@ -38,7 +38,7 @@ type upstream struct {
 	mu     sync.Mutex
 	answer func(w http.ResponseWriter) bool
 	pushes int
-	deny   bool          // answer 401 to everything: the token no longer reads it
+	deny   int           // when set, answer this status to everything
 	gate   chan struct{} // when set, a fetch's refs list waits for it to close
 	asked  []string      // every path asked for
 }
@@ -72,9 +72,14 @@ func newUpstream(t *testing.T) *upstream {
 		if gate != nil && strings.HasSuffix(r.URL.Path, "/info/refs") {
 			<-gate
 		}
-		if r.Header.Get("Authorization") != basic || deny {
+		if r.Header.Get("Authorization") != basic {
+			deny = http.StatusUnauthorized
+		}
+		if deny != 0 {
 			w.Header().Set("WWW-Authenticate", `Basic realm="`+token+`"`)
-			w.WriteHeader(http.StatusUnauthorized)
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(deny)
+			io.WriteString(w, "remote says "+token)
 			return
 		}
 		if strings.HasSuffix(r.URL.Path, "/git-receive-pack") {
@@ -140,7 +145,7 @@ func newMirrors(t *testing.T) *Mirrors {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { root.Close() })
-	m, err := New(root)
+	m, err := New(root, still, never)
 	if err != nil {
 		t.Fatal(err)
 	}

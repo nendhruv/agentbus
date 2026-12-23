@@ -36,8 +36,8 @@ var nodeTimers = regexp.MustCompile(`\b(setTimeout|setInterval|Date\.now|perform
 // here is lowered or its entry removed. It started at 214 calls in 81 files
 // (121 limits, paces and deadlines, 93 plain time.Now reads).
 var clockAllowed = map[string]int{
-	// The one read of the machine's clock.
-	"clock/clock.go": 1,
+	// The one read of the machine's clock, and the one timer handed in.
+	"clock/clock.go": 2,
 	// Default clocks handed in where none is given: a test hands its own.
 	"agents/agents.go":       1,
 	"credentials/secrets.go": 3, // the Sender's idle limit; its dial and TLS-handshake limits: a transport's setup limit is Go's, runs detached from the request, and cannot take the handed-in clock
@@ -89,6 +89,7 @@ var clockAllowed = map[string]int{
 	// A limit on an answer from another process: the runner's parent (real).
 	"cmd/agentbus/userns_linux.go": 1,
 	// Waits in control's API: folder, fork and diff waits (likely guesses), polls.
+	"gitmirror/access.go":  2, // a silent box's connection, ended by the handed-in timer (net.Conn has no other way)
 	"api/api.go":           4, // its default clock; a refused body's read deadline; the stream's ping (a pace)
 	"api/changes.go":       1,
 	"api/harnesses.go":     1,

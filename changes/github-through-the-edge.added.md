@@ -30,8 +30,19 @@
   is refused, saying so. A push that waits holds its pack on disk and no
   memory of git's.
 - A mirror is made only once GitHub answers that the repository exists and
-  the token reads it, and goes when GitHub answers that it no longer can,
-  or when the integration is removed. One integration keeps at most 32.
+  the token reads it, and goes when GitHub answers that it has no such
+  repository, or when the integration is removed. When GitHub refuses the
+  token or the request (a rate limit too), the mirror is kept, so the next
+  fetch is not a full clone, and nothing of it is served until GitHub
+  answers again. GitHub's yes lasts one minute, for the token it was given
+  to: a token that lost a repository, or a new one, is checked with GitHub
+  before it reads the mirror. A push is checked the same way before anything
+  of it is read, and GitHub's answer to a push counts as well as its answer
+  to a fetch. When GitHub sends nothing for 2 minutes, the request to it is
+  ended, saying so; a large clone that keeps moving is never cut. The same
+  holds for a turn that stops reading what it asked for. One
+  integration keeps at most 32; past that, a
+  new one takes the place of the one GitHub has refused longest.
 - **Memory, a known limit**: git through the mirror costs control memory,
   and AgentBus cannot bound what git's library decodes for one operation. A
   first clone of a repository of 108 MB and 20 000 commits peaked at 1.0 GB

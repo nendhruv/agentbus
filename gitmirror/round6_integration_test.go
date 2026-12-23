@@ -4,6 +4,7 @@ package gitmirror
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -179,7 +180,8 @@ func TestFirstFetchesAtOnceKeepTheLimit(t *testing.T) {
 	}
 	b := newBox(t, u)
 	for i := range MaxPerPrefix - 1 {
-		if err := os.MkdirAll(filepath.Join(mirrorsDir(b.m), "it", "o", fmt.Sprintf("kept%d.git", i)), 0o700); err != nil {
+		kept := filepath.Join(mirrorsDir(b.m), "it", "o", fmt.Sprintf("kept%d.git", i))
+		if err := errors.Join(os.MkdirAll(kept, 0o700), os.WriteFile(filepath.Join(kept, "HEAD"), []byte("ref: refs/heads/main\n"), 0o600)); err != nil {
 			t.Fatal(err)
 		}
 	}

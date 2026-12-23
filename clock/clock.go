@@ -26,3 +26,10 @@ func Now() time.Time {
 func Since(t time.Time) time.Duration {
 	return max(0, Now().Sub(t.Round(0)))
 }
+
+// AfterFunc runs f once d has passed, unless stop is called first. It is the
+// real timer to hand to what limits a wait on the outside: a test hands its
+// own.
+func AfterFunc(d time.Duration, f func()) (stop func() bool) {
+	return time.AfterFunc(d, f).Stop
+}

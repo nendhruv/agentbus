@@ -25,6 +25,10 @@
 //   - A push ends accepted, rejected or unknown, by go-git's push result
 //     alone. An accepted push is followed by the mirror's fetch of the
 //     branch; that fetch never changes the outcome.
+//   - A mirror is read, and the remote asked, through one owner (access.go):
+//     only by the remote's yes, no older than YesLasts, given to the same
+//     version of the secret and the same integration. One the remote
+//     refused stays on disk, closed.
 //
 // The repository's own content (its
 // files, commits and ref names) is the repository's data and reaches the
@@ -33,9 +37,10 @@
 // The interface names a remote, a credential handle and the rules, never a
 // host:
 //
-//	m, err := gitmirror.New(root)           // an os.Root on the mirrors' folder, control's own
+//	m, err := gitmirror.New(root, now, after) // an os.Root on the mirrors' folder, control's own
 //	rt, ok := gitmirror.RouteOf(method, path, query) // what a box's request is
 //	out := m.Serve(w, r, Remote{Key, URL, Client}, rt, Rules{Branches, Decide})
+//	m.Bind(name, version)                   // the integration's secret was set again
 //	m.Forget(name)                          // the mirrors of a removed integration
 //
 // Remote.Client is the credential handle: an HTTP client whose transport
@@ -59,6 +64,7 @@ import (
 	"path"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/go-git/go-git/v6/plumbing/protocol/packp"
 	"github.com/go-git/go-git/v6/plumbing/transport"
@@ -90,10 +96,21 @@ const MaxHeldPerPrefix = 8
 
 // MaxPerPrefix is how many repositories one prefix of a key (an
 // integration's name) keeps mirrors of. A clone of one more is refused,
-// with no folder made. 32: a turn works in a few repositories; this bounds
-// one that walks an owner's (a package's owner/*). Removing the
-// integration removes its mirrors (Forget).
+// with no folder made, unless one of them is closed: the remote refused it,
+// and no request is on it. The one closed longest then makes room. After a
+// restart of control none counts as closed until the remote refuses it
+// again, so with all 32 places taken a new repository is refused until then,
+// or until a place is freed: by a 404, which removes its mirror, or by Forget.
+// 32: a turn works in a few repositories; this bounds one that walks an
+// owner's (a package's owner/*). Removing the integration removes its
+// mirrors (Forget).
 const MaxPerPrefix = 32
+
+// YesLasts is how long the remote's yes to a refs list lets a fetch's other
+// requests be served without asking it again. A minute: git sends them right
+// after the refs list, so an ordinary fetch asks nothing more, and it is the
+// longest a credential that lost the repository can still read the mirror.
+const YesLasts = time.Minute
 
 // Route is what a box's request asks of a repository.
 type Route struct {
@@ -141,13 +158,17 @@ func RouteOf(method, p, query string) (Route, bool) {
 
 // Remote is the repository a mirror follows.
 type Remote struct {
-	// Key names the mirror in the mirrors' folder: a prefix of the caller's
+	// Key names the mirror, its case kept (folder): a prefix of the caller's
 	// (an integration's name) and the route's repository, such as
 	// github/o/r.git. Forget(prefix) removes every mirror under a prefix.
 	Key string
 	// URL is the repository at the remote, such as
 	// https://github.com/o/r.git.
 	URL string
+	// Credential names the credential Client adds, never its value: such as
+	// the version of the secret. The remote's yes to one is no yes to
+	// another, so a mirror starts closed to a new one.
+	Credential string
 	// Client carries every request to the remote, and adds its credential.
 	// An error of its transport with a NotSent() bool method answering true
 	// says the request never left: a push it ends is rejected.
@@ -174,6 +195,11 @@ type Rules struct {
 	// Decide answers nil to let the push go to the remote, or an error
 	// whose text, fixed words, is the refusal the box and the record get.
 	Decide func(ctx context.Context, u Update) error
+	// Asks, when set, runs before the remote is asked whether this request
+	// may read the mirror, if it has to be: it records that, and the func it
+	// answers records how that ended. For a push, whose own record starts
+	// only with Decide. An error: the remote is not asked.
+	Asks func() (ended func(Outcome), err error)
 }
 
 // The three ends of a push sent to the remote (Outcome.Push).
@@ -216,7 +242,7 @@ const (
 	whyKept        = "what the remote sent could not be read or kept"
 	whyUnread      = "the remote has no such repository, or the token cannot read it"
 	whyNotAsked    = "the request was not sent to the remote"
-	whyEnded       = "the request ended before the remote answered"
+	whyEnded       = "the request ended before the remote's answer was read"
 	whyMirror      = "the mirror of the repository could not be read or written"
 	whyBody        = "the request's body could not be read, or is larger than AgentBus takes (256 MiB)"
 	whyType        = "the request is not git's smart HTTP"
@@ -235,7 +261,11 @@ const (
 	whyFailed      = "the exchange with the mirror failed"
 	whyWaited      = "the request ended while it waited for the mirror"
 	whyHeld        = "as many pushes of this integration wait for a decision as AgentBus holds (8); push again once one is decided"
-	whyGone        = "the integration was removed while the repository was fetched"
+	whyGone        = "the integration was removed while the request ran"
+	whySecret      = "the integration's secret was set again while this request waited; try again"
+	whySilent      = "the remote sent nothing for 2 minutes, so the request to it was ended; try again"
+	whyBoxSilent   = "nothing of the request moved on the turn's side for 2 minutes, so it was ended; try again"
+	whyNotRecorded = "the call could not be recorded, so it did not leave"
 )
 
 // keyShape is a mirror's key: parts of letters, digits, . _ and -.
@@ -251,6 +281,25 @@ func keyOK(key string) bool {
 	return true
 }
 
+// folder is key's name in the mirrors' folder: each upper-case letter is !
+// and the lower-case one, as in Go's module cache. So names that differ only
+// in case have folders of their own on a disk that ignores case too. They
+// are not folded into one: on some git hosts they are two repositories. No
+// key holds a ! (keyOK), so no two keys share a folder, and one part stays
+// one part. A part has at most 100 characters, so its folder's name at most
+// 200, under the 255 a disk takes.
+func folder(key string) string {
+	var b strings.Builder
+	for _, c := range []byte(key) {
+		if 'A' <= c && c <= 'Z' {
+			b.WriteByte('!')
+			c += 'a' - 'A'
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
 // Serve answers one request of a box from the mirror of r: the refs list
 // after a fetch from the remote, a fetch's pack, or a push, which goes to
 // the remote only once rules pass, and lands in the mirror only once the
@@ -260,6 +309,9 @@ func (m *Mirrors) Serve(w http.ResponseWriter, req *http.Request, r Remote, rt R
 	if !keyOK(r.Key) || r.Client == nil {
 		return fail(w, http.StatusInternalServerError, whyMirror)
 	}
+	v := m.enter(r)
+	defer v.done()
+	var asked func(Outcome) // records the end of what rules.Asks recorded
 	ctx := req.Context()
 	svc := "git-upload-pack"
 	if rt.Push {
@@ -289,28 +341,47 @@ func (m *Mirrors) Serve(w http.ResponseWriter, req *http.Request, r Remote, rt R
 		}
 		body = io.NopCloser(br)
 	}
-	// The generation this request arrived with, read before it waits for
-	// a place: no write of it to the mirror happens once Forget raised
-	// it, even a Forget that ran while it waited.
-	gen := m.genOf(r.Key)
 	slot, ok := m.admit(ctx)
 	if !ok {
 		return fail(w, http.StatusServiceUnavailable, whyWaited)
 	}
 	defer slot.release()
+	var s said
 	if rt.Advertise {
 		// The refs the box reads are the remote's as of now; a mirror is
 		// made only by a fetch that worked.
-		if out, ok := m.refresh(ctx, w, r, gen); !ok {
-			return out
+		s = v.refresh(ctx)
+	} else {
+		// A fetch's or a push's own request comes right after the refs list,
+		// so within YesLasts it asks nothing. A push is asked for before
+		// anything of it is unpacked or checked, or its answer would tell of
+		// a mirror the remote no longer lets the box read.
+		s = v.confirm(ctx, func() error {
+			if rules.Asks == nil {
+				return nil
+			}
+			var err error
+			if asked, err = rules.Asks(); err != nil {
+				return errNotRecorded
+			}
+			return nil
+		})
+	}
+	out, ok := s.answer(ctx, w)
+	if asked != nil {
+		note := out
+		if ok {
+			note.Status = http.StatusOK
 		}
+		asked(note)
 	}
-	if !m.exists(r.Key) {
-		return fail(w, http.StatusConflict, whyNoMirror)
+	if !ok {
+		return out
 	}
-	st, err := m.mirror(r.Key, gen)
+	st, err := v.open()
 	if err != nil {
-		return fail(w, http.StatusConflict, whyNoMirror)
+		out, _ := said{err: err}.answer(ctx, w)
+		return out
 	}
 	defer st.Close()
 	if rt.Advertise {
@@ -319,8 +390,12 @@ func (m *Mirrors) Serve(w http.ResponseWriter, req *http.Request, r Remote, rt R
 		w.Header().Set("Content-Type", "application/x-"+svc+"-result")
 	}
 	w.Header().Set("Cache-Control", "no-cache")
-	cw := &counter{w: w}
-	out := Outcome{Status: http.StatusOK}
+	bs := m.boxSide(w)
+	if body != nil {
+		body = fromBox{body, bs}
+	}
+	cw := &counter{w: w, b: bs}
+	out = Outcome{Status: http.StatusOK}
 	rep := &reply{w: cw, report: rt.Push && !rt.Advertise, out: &out}
 	proto := ""
 	if v := req.Header.Get("Git-Protocol"); v == "version=2" || v == "version=1" {
@@ -332,11 +407,16 @@ func (m *Mirrors) Serve(w http.ResponseWriter, req *http.Request, r Remote, rt R
 	case rt.Advertise:
 		err = transport.ReceivePack(ctx, st, nil, rep, &transport.ReceivePackRequest{GitProtocol: proto, AdvertiseRefs: true, StatelessRPC: true})
 	default:
-		err = m.receive(ctx, r, gen, body, rep, proto, rules, &out, slot)
+		err = v.receive(ctx, body, rep, proto, rules, &out, slot)
 	}
 	out.Bytes = cw.n
 	if err != nil && out.Why == "" && out.Push != PushAccepted {
 		out.Why = whyFailed
+		if gone := v.standing(); gone != nil {
+			out.Why = wordsOf(gone)
+		} else if bs.silent.Load() {
+			out.Why = whyBoxSilent
+		}
 	}
 	if !cw.wrote {
 		if out.Push != "" {
@@ -345,6 +425,9 @@ func (m *Mirrors) Serve(w http.ResponseWriter, req *http.Request, r Remote, rt R
 			// stays, with an empty answer.
 			w.WriteHeader(http.StatusOK)
 			return out
+		}
+		if out.Why == whyGone || out.Why == whySecret {
+			return fail(w, http.StatusConflict, out.Why)
 		}
 		return fail(w, http.StatusBadRequest, out.Why)
 	}
@@ -365,16 +448,16 @@ var errHeld = errors.New("gitmirror: held")
 // (a report-status, a few lines; progress is dropped by the reply writer)
 // and the staging store is closed, so a push held for a person keeps only
 // its pack on disk, with no store, index or cache in memory.
-func (m *Mirrors) receive(ctx context.Context, r Remote, gen uint64, body io.ReadCloser, rep io.Writer, proto string, rules Rules, out *Outcome, slot *slot) error {
-	stage, err := m.stage(r.Key)
+func (v *visit) receive(ctx context.Context, body io.ReadCloser, rep io.Writer, proto string, rules Rules, out *Outcome, slot *slot) error {
+	stage, err := v.stage()
 	if err != nil {
-		out.Why = whyMirror
+		out.Why = wordsOf(err)
 		return err
 	}
 	defer stage.drop()
 	var c *packp.Command
 	hook := func(ctx context.Context, info *transport.PreReceiveInfo) error {
-		why := m.rulesOf(stage, r, gen, info.Commands, rules, out)
+		why := v.rulesOf(stage, info.Commands, rules, out)
 		if why != "" {
 			out.Why = why
 			return errors.New(why)
@@ -383,12 +466,12 @@ func (m *Mirrors) receive(ctx context.Context, r Remote, gen uint64, body io.Rea
 		return errHeld
 	}
 	var buf bytes.Buffer
-	err = transport.ReceivePack(ctx, m.wrapStaging(stage.st), body, nopClose{&buf}, &transport.ReceivePackRequest{GitProtocol: proto, StatelessRPC: true,
+	err = transport.ReceivePack(ctx, v.m.wrapStaging(stage.st), body, nopClose{&buf}, &transport.ReceivePackRequest{GitProtocol: proto, StatelessRPC: true,
 		Hooks: transport.ReceivePackHooks{PreReceive: hook}})
 	stage.close()
 	if c != nil {
 		err = nil
-		out.Why = m.decideAndPush(ctx, stage, r, gen, c, rules, out, slot)
+		out.Why = v.decideAndPush(ctx, stage, c, rules, out, slot)
 	}
 	if _, werr := rep.Write(buf.Bytes()); err == nil {
 		err = werr
@@ -404,7 +487,7 @@ func (nopClose) Close() error { return nil }
 // store: one branch, one the rules name, no delete, the commit there, a
 // create of an absent branch or a fast-forward of the mirror's: "" when
 // they pass.
-func (m *Mirrors) rulesOf(stage *staging, r Remote, gen uint64, cmds []*packp.Command, rules Rules, out *Outcome) string {
+func (v *visit) rulesOf(stage *staging, cmds []*packp.Command, rules Rules, out *Outcome) string {
 	if len(cmds) != 1 {
 		return whyOne
 	}
@@ -427,7 +510,7 @@ func (m *Mirrors) rulesOf(stage *staging, r Remote, gen uint64, cmds []*packp.Co
 	default:
 		return whyFailed
 	}
-	return m.checkMove(stage, r.Key, gen, c)
+	return v.checkMove(stage, c)
 }
 
 // decideAndPush asks Decide, with the push's place given up while it
@@ -435,9 +518,9 @@ func (m *Mirrors) rulesOf(stage *staging, r Remote, gen uint64, cmds []*packp.Co
 // the mirror's refs, the push to the remote from the approved old tip, and
 // on an accepted push the mirror's fetch of the branch from the remote.
 // "" once the remote took it.
-func (m *Mirrors) decideAndPush(ctx context.Context, stage *staging, r Remote, gen uint64, c *packp.Command, rules Rules, out *Outcome, slot *slot) string {
+func (v *visit) decideAndPush(ctx context.Context, stage *staging, c *packp.Command, rules Rules, out *Outcome, slot *slot) string {
 	if rules.Decide != nil {
-		if !m.hold(r.Key) {
+		if !v.m.hold(v.key) {
 			// Refused before Decide: recorded as the edge's other
 			// refusals are (Outcome.Decided false).
 			return whyHeld
@@ -445,7 +528,7 @@ func (m *Mirrors) decideAndPush(ctx context.Context, stage *staging, r Remote, g
 		out.Decided = true
 		slot.release()
 		err := rules.Decide(ctx, *out.Update)
-		m.unhold(r.Key)
+		v.m.unhold(v.key)
 		if err != nil {
 			return err.Error()
 		}
@@ -456,24 +539,27 @@ func (m *Mirrors) decideAndPush(ctx context.Context, stage *staging, r Remote, g
 		out.Decided = true
 	}
 	if err := stage.open(); err != nil {
-		return whyMirror
+		return wordsOf(err)
 	}
 	why := ""
-	m.locked(r.Key, func() {
+	err := v.m.locked(ctx, v.key, func() {
 		// Again, under the lock: what the rules approved is still where the
 		// mirror's branch is, so a second push of the same branch, a create
 		// too, finds it moved.
-		if why = m.checkMove(stage, r.Key, gen, c); why != "" {
+		if why = v.checkMove(stage, c); why != "" {
 			return
 		}
-		out.Push, why = m.pushUp(ctx, stage, r, c)
+		out.Push, why = v.pushUp(ctx, stage, c)
 		if out.Push == PushAccepted {
 			// The mirror takes the branch from the remote, as the remote
 			// has it now. A fetch that fails leaves the mirror behind; the
 			// push stays accepted, and the next refs list catches up.
-			m.fetchRef(ctx, r, gen, c.Name)
+			v.fetchRef(ctx, c.Name)
 		}
 	})
+	if err != nil {
+		return wordsOf(err)
+	}
 	return why
 }
 
@@ -515,12 +601,15 @@ func (l *limited) Close() error { _ = l.z.Close(); return l.in.Close() }
 // counter counts what the box got, and closes as go-git's writer must.
 type counter struct {
 	w     http.ResponseWriter
+	b     *boxSide
 	n     int64
 	wrote bool
 }
 
 func (c *counter) Write(p []byte) (int, error) {
 	c.wrote = true
+	c.b.out.wait(true)
+	defer c.b.out.wait(false)
 	n, err := c.w.Write(p)
 	c.n += int64(n)
 	return n, err

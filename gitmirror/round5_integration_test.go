@@ -211,8 +211,8 @@ func TestRemoteMovedSinceApprovalMovesNothing(t *testing.T) {
 // P2 5 (review 5): a mirror is made only by a fetch that worked. A clone
 // of a repository the remote does not have leaves no folder and no lock;
 // a prefix keeps at most its limit of mirrors, and one more makes none;
-// when the remote answers that the credential no longer reads a
-// repository, its mirror goes. On round 5 the folder was made before the
+// when the remote answers that it no longer has a repository, its mirror
+// goes. On round 5 the folder was made before the
 // remote was asked, and stayed.
 func TestMirrorsAreMadeOnlyWhenReadable(t *testing.T) {
 	u := newUpstream(t)
@@ -247,14 +247,14 @@ func TestMirrorsAreMadeOnlyWhenReadable(t *testing.T) {
 	if _, err := os.Stat(b.mirror("t")); !os.IsNotExist(err) || b.last().Why != whyFull {
 		t.Fatalf("over the limit: %v %+v", err, b.last())
 	}
-	u.mu.Lock()
-	u.deny = true
-	u.mu.Unlock()
+	if err := os.Rename(filepath.Join(u.root, "o", "r.git"), filepath.Join(u.root, "o", "moved.git")); err != nil {
+		t.Fatal(err)
+	}
 	if _, ok := try(t, filepath.Join(dir, "r"), "fetch", "-q"); ok {
 		t.Fatal("a fetch the remote refused worked")
 	}
 	if _, err := os.Stat(b.mirror("r")); !os.IsNotExist(err) {
-		t.Fatalf("the mirror the credential no longer reads is still there: %v", err)
+		t.Fatalf("the mirror of a repository the remote no longer has is still there: %v", err)
 	}
 }
 

@@ -4,9 +4,12 @@ package api
 
 import (
 	"encoding/base64"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/cgi"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +20,7 @@ import (
 
 	"github.com/staysup/agentbus/credentials"
 	"github.com/staysup/agentbus/event"
+	"github.com/staysup/agentbus/gitmirror"
 	"github.com/staysup/agentbus/settings"
 	"github.com/staysup/agentbus/testwait"
 )
@@ -312,4 +316,150 @@ func TestIntegrationHeldCapIsRecorded(t *testing.T) {
 	if len(refused) != 1 || refused[0].Error != held {
 		t.Fatalf("recorded: %+v", refused)
 	}
+}
+
+// A mirror's yes is the token's it was given to: once the person sets the
+// secret again, a pack request that would have been served a moment before
+// is asked of the service with the new token first, and refused when the
+// service refuses that one. The mirrors' clock does not move here.
+func TestIntegrationNewSecretReadsNoOldMirror(t *testing.T) {
+	e, f := integrationEnvWith(t, time.Hour, func(*settings.Policy) {})
+	gitBackend(t, f)
+	if code, raw := with(t, e, token, "POST", "/api/v0/integrations", intBody(f, f.srv.URL)); code != http.StatusCreated {
+		t.Fatalf("add: %d %s", code, raw)
+	}
+	clone, _ := boxClone(t, e, mcpWriteTok)
+	id := intGit(t, clone, "rev-parse", "origin/main")
+	pack := func() (int, string) {
+		t.Helper()
+		pkt := func(s string) string { return fmt.Sprintf("%04x%s", len(s)+4, s) }
+		r := e.req(t, "POST", "/api/v0/integrations/gh/git/o/r.git/git-upload-pack", strings.NewReader(pkt("want "+id+"\n")+"0000"+pkt("done\n")))
+		r.Header.Set("Authorization", "Bearer "+mcpWriteTok)
+		r.Header.Set("Content-Type", "application/x-git-upload-pack-request")
+		resp, raw := do(t, r)
+		return resp.StatusCode, raw
+	}
+	if code, raw := pack(); code != 200 || !strings.Contains(raw, "PACK") {
+		t.Fatalf("a pack request with the first secret: %d", code)
+	}
+	st, err := e.api.cfg.Secrets.Status(mustSecretName(t, "integration/gh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := e.req(t, "PUT", "/api/v0/secrets/integration/gh", strings.NewReader(`{"value":"`+intRotated+`"}`))
+	r.Header.Set("Authorization", "Bearer "+token)
+	r.Header.Set("If-Match", `"`+st.Version+`"`)
+	if resp, raw := do(t, r); resp.StatusCode != http.StatusOK {
+		t.Fatalf("set again: %d %s", resp.StatusCode, raw)
+	}
+	f.mu.Lock()
+	f.git = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusUnauthorized) })
+	f.mu.Unlock()
+	if code, raw := pack(); code != http.StatusNotFound || !strings.Contains(raw, "refused the token (401)") || strings.Contains(raw, "PACK") {
+		t.Fatalf("a pack request with a new secret the service refuses: %d, a pack: %v", code, strings.Contains(raw, "PACK"))
+	}
+}
+
+// Setting an integration's secret again, or removing it, ends what the
+// service allowed the one before: a request still on its way with the old
+// version is refused at the mirror, within the minute too. And when a push's
+// own request has the service asked, with the secret, whether the mirror may
+// be read, that is recorded as the refs list is.
+func TestIntegrationSecretChangeEndsTheMirrorsYes(t *testing.T) {
+	e, f := integrationEnvWith(t, time.Hour, func(*settings.Policy) {})
+	gitBackend(t, f)
+	if code, raw := with(t, e, token, "POST", "/api/v0/integrations", intBody(f, f.srv.URL)); code != http.StatusCreated {
+		t.Fatalf("add: %d %s", code, raw)
+	}
+	clone, _ := boxClone(t, e, mcpWriteTok)
+	id := intGit(t, clone, "rev-parse", "origin/main")
+	pkt := func(s string) string { return fmt.Sprintf("%04x%s", len(s)+4, s) }
+	late := func(version string) (int, string) {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("POST", "http://box/", strings.NewReader(pkt("want "+id+"\n")+"0000"+pkt("done\n")))
+		r.Header.Set("Content-Type", "application/x-git-upload-pack-request")
+		e.api.cfg.Mirrors.Serve(w, r, gitmirror.Remote{Key: "gh/o/r.git", URL: "http://127.0.0.1:1/o/r.git", Credential: version, Client: &http.Client{}},
+			gitmirror.Route{Repo: "o/r.git"}, gitmirror.Rules{})
+		return w.Code, w.Body.String()
+	}
+	version := func() string {
+		t.Helper()
+		st, err := e.api.cfg.Secrets.Status(mustSecretName(t, "integration/gh"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st.Version
+	}
+	change := func(method, body string) {
+		t.Helper()
+		r := e.req(t, method, "/api/v0/secrets/integration/gh", strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+token)
+		r.Header.Set("If-Match", `"`+version()+`"`)
+		if resp, raw := do(t, r); resp.StatusCode/100 != 2 {
+			t.Fatalf("%s of the secret: %d %s", method, resp.StatusCode, raw)
+		}
+	}
+	first := version()
+	if code, raw := late(first); code != 200 || !strings.Contains(raw, "PACK") {
+		t.Fatalf("within the minute: %d", code)
+	}
+	change("PUT", `{"value":"`+intRotated+`"}`)
+	if code, raw := late(first); code != http.StatusConflict || !strings.Contains(raw, "try again") {
+		t.Errorf("the old version once the secret was set again: %d, a pack: %v", code, strings.Contains(raw, "PACK"))
+	}
+
+	// The new token is one the service takes: it is asked by the push.
+	reads := func(kind event.Kind) (n int, last event.Event) {
+		for _, ev := range intEvents(t, e, kind) {
+			if ev.ToolName == "gh_git_read" {
+				n, last = n+1, ev
+			}
+		}
+		return n, last
+	}
+	f.mu.Lock()
+	f.git = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) })
+	f.mu.Unlock()
+	asked, _ := reads(event.IntegrationRequested)
+	r := e.req(t, "POST", "/api/v0/integrations/gh/git/o/r.git/git-receive-pack",
+		strings.NewReader(pkt(strings.Repeat("0", 40)+" "+id+" refs/heads/agent/y\x00 report-status\n")+"0000"))
+	r.Header.Set("Authorization", "Bearer "+mcpWriteTok)
+	r.Header.Set("Content-Type", "application/x-git-receive-pack-request")
+	if resp, raw := do(t, r); resp.StatusCode != http.StatusNotFound || !strings.Contains(raw, "(403)") {
+		t.Errorf("a push the service lets not read: %d %s", resp.StatusCode, raw)
+	}
+	n, _ := reads(event.IntegrationRequested)
+	done, last := reads(event.IntegrationCompleted)
+	if n != asked+1 || done != n || last.Status != http.StatusNotFound || !strings.Contains(last.Error, "(403)") {
+		t.Errorf("recorded %d requested, was %d, and %d completed, the last %d %q", n, asked, done, last.Status, last.Error)
+	}
+
+	second := version()
+	change("DELETE", "")
+	if code, raw := late(second); code != http.StatusConflict || !strings.Contains(raw, "try again") {
+		t.Errorf("a version once the secret was removed: %d %s", code, raw)
+	}
+}
+
+// noRemove is a secret store whose secrets cannot be removed.
+type noRemove struct{ credentials.Store }
+
+func (noRemove) Remove(credentials.Name, credentials.Write) error {
+	return errors.New("cannot be removed")
+}
+
+// A removal that fails keeps the integration, and its git goes on: the
+// mirrors take the version of the secret it is still bound to.
+func TestIntegrationKeptAfterAFailedRemovalServesGit(t *testing.T) {
+	e, f := integrationEnvWith(t, time.Hour, func(*settings.Policy) {})
+	gitBackend(t, f)
+	if code, raw := with(t, e, token, "POST", "/api/v0/integrations", intBody(f, f.srv.URL)); code != http.StatusCreated {
+		t.Fatalf("add: %d %s", code, raw)
+	}
+	clone, _ := boxClone(t, e, mcpWriteTok)
+	e.api.cfg.Secrets = noRemove{e.api.cfg.Secrets}
+	if code, raw := with(t, e, token, "DELETE", "/api/v0/integrations/gh", ""); code/100 == 2 {
+		t.Fatalf("the removal: %d %s", code, raw)
+	}
+	intGit(t, clone, "fetch", "-q", "origin")
 }

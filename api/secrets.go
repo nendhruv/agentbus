@@ -262,6 +262,7 @@ func (a *API) setSecret(w http.ResponseWriter, r *http.Request) {
 		s, err = a.cfg.Secrets.Set(n, v, credentials.Write{By: actorOf(r), Expect: expect})
 		if err == nil && isInteg {
 			bindErr = a.cfg.Integrations.Bind(integ, s.Version)
+			a.bindMirrors(integ, s.Version)
 		}
 		return err
 	})
@@ -295,8 +296,17 @@ func (a *API) removeSecret(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	integ, isInteg := strings.CutPrefix(n.String(), "integration/")
 	err := a.withLive(r, func() error {
-		return a.cfg.Secrets.Remove(n, credentials.Write{By: actorOf(r), Expect: expect})
+		if isInteg {
+			a.toolsMu.Lock()
+			defer a.toolsMu.Unlock()
+		}
+		err := a.cfg.Secrets.Remove(n, credentials.Write{By: actorOf(r), Expect: expect})
+		if err == nil && isInteg {
+			a.bindMirrors(integ, "")
+		}
+		return err
 	})
 	a.forgetKeyModels(n)
 	if err != nil {

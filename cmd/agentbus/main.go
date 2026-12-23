@@ -2173,7 +2173,7 @@ func openMirrors(dir string) (*gitmirror.Mirrors, error) {
 	if err != nil {
 		return nil, err
 	}
-	m, err := gitmirror.New(root)
+	m, err := gitmirror.New(root, clock.Now, clock.AfterFunc)
 	if err != nil {
 		root.Close()
 		return nil, err

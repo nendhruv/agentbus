@@ -142,15 +142,15 @@ var (
 		"The refs list first brings the mirror up to the service, as a git client with the integration's secret; everything the turn reads is git's protocol written by AgentBus from the mirror, so nothing of the service's own (its headers, its messages, its report) reaches the turn. The repository's content is its own data: a token committed into it is not hidden. " +
 		"The refs list, a clone and a fetch are decided by the rules as <integration>_git_read, a push as <integration>_git_push: allow runs it, ask holds it for a person, forbid refuses it. " +
 		"A push is received apart from the mirror, and updates one branch, one of those the git form names, as a fast-forward of the branch read from the mirror, and deletes none; then the rules decide, with the repository and the update (<ref> <old>..<new>) as its arguments. Only then, with the checks made again, does control push it to the service from the old tip approved: if the service's branch is no longer there, nothing moves. The push ends accepted (the service's answer took it; the mirror then fetches the branch from the service), rejected (nothing moved) or unknown (it was sent and no answer said it was taken, or the answer contradicts itself: a refusal that go-git reads as taken), by that answer alone. The mirror is written only by fetching from the service: nothing a push brings enters it. A refusal or a failure is git's own report with fixed words, so git shows why; no error text of the service's or of AgentBus's git server reaches the turn. " +
-		"A mirror is made by the first refs list the service answers, and removed when the service answers that the repository is gone or the secret cannot read it; an integration keeps at most 32. At most four mirror operations run at once on control; more wait. At most 8 pushes of an integration wait for the rules' decision at once; one more is refused. " +
+		"A mirror is made by the first refs list the service answers, and removed when the service answers that it has no such repository (404), or with the integration. When the service refuses the token (401) or the request (403, which can be a rate limit), the mirror is kept, and nothing of it is served until the service answers a refs list again. The service's answer to a refs list lets the other requests of a fetch or a push be served for one minute, with that version of the secret only; a later one, or the first after the secret was set again, has control ask the service for its refs list first, and is served or refused by the answer, before anything of a push is unpacked. When a push has it asked, that is recorded as <integration>_git_read. A request that came before the secret was set again and waited is refused with 409: try again. A request to the service is ended when the service sends nothing for 2 minutes; there is no limit on the whole of it. So is a turn's own request that takes, or sends, nothing for 2 minutes. An integration keeps at most 32; a new one past that takes the place of the one the service has refused longest, when no request is on it, and is refused when there is none. At most four mirror operations run at once on control; more wait. At most 8 pushes of an integration wait for the rules' decision at once; one more is refused. " +
 		"Recorded as integration.requested and integration.completed, a push that the service did not take with its outcome in fixed words. The body is at most 256 MiB, gzip unpacked too."
 	integrationGitReplies = []reply{{status: 200, doc: "git's smart HTTP, written from the mirror.", raw: true}, badRequest,
 		fail(http.StatusForbidden, "The rules refuse the call, a person refused it, or the token may not call it."),
 		fail(http.StatusNotFound, "No such integration, it has no git form, the path is not git's smart HTTP on <owner>/<repo>.git, or the service refused the token (401) or the request (403), or has no such repository the token can read; the body says which."),
-		fail(http.StatusConflict, "A fetch or a push before the repository's refs were read, or the integration was removed while its first fetch ran."),
-		fail(http.StatusInsufficientStorage, "The integration keeps mirrors of as many repositories as AgentBus keeps (32)."),
+		fail(http.StatusConflict, "A fetch or a push before the repository's refs were read, or the integration was removed, or its secret set again, while the request waited or ran; the body says which."),
+		fail(http.StatusInsufficientStorage, "The integration keeps mirrors of as many repositories as AgentBus keeps (32), and none of them is one the service refused that no request is on."),
 		fail(http.StatusServiceUnavailable, "The request ended while it waited for a place among the mirror operations running at once."),
-		fail(http.StatusBadGateway, "The secret cannot be used, the service could not be reached, or what it answered could not be read or kept; the body says which.")}
+		fail(http.StatusBadGateway, "The secret cannot be used, the service could not be reached, it answered in a way AgentBus does not read, what it sent could not be read or kept, the service sent nothing for 2 minutes, the request ended before the answer was read, or the mirror itself could not be read or written. The body says which, in fixed words, but not always why: when the secret was refused as the request left, it says only that the request was not sent, and when the answer was over the size limit, only that it could not be kept. The error of integration.completed says the rest.")}
 	integrationHTTPRoutes = []route{
 		{method: "GET", path: "/api/v0/integrations/{id}/http/{path}", op: "integrationGet", level: policy.Read, perCall: true, action: run.ActRun,
 			at: atBody, toolsSwitch: true, idDoc: "An integration's name, such as github. Another shape gets 404.",
@@ -354,6 +354,7 @@ func (a *API) addIntegration(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 			a.syncIntegrations(list)
+			a.bindMirrors(rec.Name, rec.SecretVersion)
 			return nil
 		})
 	})
@@ -381,7 +382,7 @@ func (a *API) removeIntegration(w http.ResponseWriter, r *http.Request, id strin
 	err := a.withLive(r, func() error {
 		a.toolsMu.Lock()
 		defer a.toolsMu.Unlock()
-		return a.cfg.Integrations.Remove(id, func(list []integration.Record) error {
+		err := a.cfg.Integrations.Remove(id, func(list []integration.Record) error {
 			// Its mirrors go first: what control fetched with the secret
 			// goes with it. A mirror that cannot be removed keeps the
 			// integration and its secret.
@@ -409,11 +410,25 @@ func (a *API) removeIntegration(w http.ResponseWriter, r *http.Request, id strin
 			a.syncIntegrations(list)
 			return nil
 		})
+		if kept, ok := a.cfg.Integrations.Get(id); err != nil && ok {
+			// Kept after all: Forget left its mirrors taking no version.
+			a.bindMirrors(kept.Name, kept.SecretVersion)
+		}
+		return err
 	})
 	if a.integrationFailed(w, err) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// bindMirrors tells the git mirrors which version of its secret the
+// integration name takes now, "" for none: what the service allowed an
+// earlier one ends. Under toolsMu.
+func (a *API) bindMirrors(name, version string) {
+	if a.cfg.Mirrors != nil {
+		a.cfg.Mirrors.Bind(name, version)
+	}
 }
 
 // integrationFailed answers err, if there is one, and says whether it did.
@@ -868,7 +883,7 @@ func (a *API) integrationGit(w http.ResponseWriter, r *http.Request, id string) 
 		writeError(w, http.StatusBadGateway, ref.Why)
 		return
 	}
-	remote := gitmirror.Remote{Key: rec.Name + "/" + rt.Repo, URL: rec.Git.Endpoint + "/" + rt.Repo, Client: client}
+	remote := gitmirror.Remote{Key: rec.Name + "/" + rt.Repo, URL: rec.Git.Endpoint + "/" + rt.Repo, Credential: rec.SecretVersion, Client: client}
 	var ic *integrationCall
 	rules := gitmirror.Rules{Branches: rec.Git.Push}
 	if part == integration.GitRead {
@@ -881,6 +896,21 @@ func (a *API) integrationGit(w http.ResponseWriter, r *http.Request, id string) 
 			return
 		}
 	} else {
+		// Whether the mirror may be read is asked of the service with the
+		// secret, as the refs list is: recorded as one, before the push is.
+		rules.Asks = func() (func(gitmirror.Outcome), error) {
+			ask := a.newIntegrationCall(r, c, rec, integration.ToolName(rec.Name, integration.GitRead), integration.KindRead)
+			if err := ask.requested(); err != nil {
+				return nil, err
+			}
+			return func(out gitmirror.Outcome) {
+				whyNot := out.Why
+				if w := why(); w != "" && whyNot != "" {
+					whyNot = w
+				}
+				ask.completed(out.Status, out.Bytes, whyNot)
+			}, nil
+		}
 		rules.Decide = func(ctx context.Context, u gitmirror.Update) error {
 			args := map[string]any{"repository": repo, "updates": []any{u.String()}}
 			if ok, res := a.gateIntegration(r, c, name, args); !ok {
