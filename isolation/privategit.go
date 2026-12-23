@@ -53,11 +53,17 @@ func privateGitEnv() []string {
 var gitVersions sync.Map // program -> [2]int
 
 // privateGitAtLeast says whether the private repo's git is major.minor or
-// later. A version it cannot read counts as older. It asks with the private
-// repo's own arguments, as every call of it does, though --version reads no
-// repo.
+// later. A version it cannot read counts as older.
 func (s *Space) privateGitAtLeast(ctx context.Context, major, minor int) bool {
-	cmd := privateGit(ctx, append(s.gitBaseArgs(), "--version")...)
+	return privateGitAtLeast(ctx, major, minor)
+}
+
+// privateGitAtLeast is Space.privateGitAtLeast for code that has no space.
+// git --version reads no repo, so no folder is named to it and none is made
+// for it: the private repo's arguments, asked of an empty Space, made
+// .isolation/no-work in the process's own folder.
+func privateGitAtLeast(ctx context.Context, major, minor int) bool {
+	cmd := privateGit(ctx, "--version")
 	v, ok := gitVersions.Load(cmd.Path)
 	if !ok {
 		cmd.Env = sealedGitEnv()

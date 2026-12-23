@@ -1,6 +1,7 @@
 package isolation
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"os/exec"
@@ -639,7 +640,7 @@ func TestOffDiskKeptCase(t *testing.T) {
 // a link; the newer is followed, so git's word on a link is asked only
 // from 2.37). On the person's disk at Open, and made by a turn in the copy.
 func TestOffDiskSomethingAtThePath(t *testing.T) {
-	newer := (&Space{}).privateGitAtLeast(t.Context(), 2, 37)
+	newer := privateGitAtLeast(t.Context(), 2, 37)
 	for _, kind := range []string{"link", "folder"} {
 		t.Run(kind, func(t *testing.T) {
 			make := func(p string) {
@@ -763,5 +764,112 @@ func TestSparseIndexFileVersions(t *testing.T) {
 				t.Fatalf("version %s, sparse %v: %v %v", v, sparse, got, err)
 			}
 		}
+	}
+}
+
+// offdisk.json is read once per gitWork and top, not once for each level
+// of folders a checkpoint asks git about (Fable's finding 2): a turn that
+// writes eight levels deep under a top that keeps rules off its disk.
+func TestOffDiskReadOnce(t *testing.T) {
+	mono := t.TempDir()
+	gitDo(t, mono, "init", "-q")
+	fixture(t, mono, map[string]string{"api/a.py": "a\n", "web/.gitignore": "*.web\n", "web/w.py": "w\n"})
+	gitDo(t, mono, "add", "-A")
+	gitDo(t, mono, "commit", "-q", "-m", "init")
+	sparsePatterns(t, mono, "/api/")
+	offDiskAt(t, mono, "web")
+	b, s := open(t, Copy, mono)
+	deep := "web/l1/l2/l3/l4/l5/l6/l7/l8"
+	before := testOffDiskReads.Load()
+	got := changedBy(t, b, s, "t1", map[string]string{deep + "/c.web": "c", deep + "/n.py": "n"})
+	reads := testOffDiskReads.Load() - before
+	t.Logf("offdisk.json read %d times in one checkpoint", reads)
+	if want := []string{deep + "/n.py"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("changeset: %v, want %v", got, want)
+	}
+	if reads != 1 {
+		t.Fatalf("offdisk.json read %d times in one checkpoint, want 1", reads)
+	}
+}
+
+// A treeless clone (--filter=tree:0) in cone mode on a, with a sparse
+// index, and a session on b/c/d, which the person made on disk: the index
+// holds b/ as one folder entry, and the clone has the trees on the
+// folder's path (b, b/c, b/c/d) but not b/x's, which nothing of the folder
+// needs. The copy opens, and still follows b/c/d whole: its tracked file is
+// no change, a new one is (Fable's finding 4). An older git cannot read
+// the sparse index and refuses, as for every folder inside one.
+func TestFolderSiblingTreeMissing(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "src")
+	if err := os.MkdirAll(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitDo(t, src, "init", "-q")
+	fixture(t, src, map[string]string{"a/a.py": "a\n", "b/c/d/f.py": "f\n", "b/c/.gitignore": "*.gen\n", "b/x/y.py": "y\n"})
+	gitDo(t, src, "add", "-A")
+	gitDo(t, src, "commit", "-q", "-m", "init")
+	gitDo(t, src, "config", "uploadpack.allowFilter", "true")
+	gitDo(t, src, "config", "uploadpack.allowAnySHA1InWant", "true")
+	sparseCone(t, src, "a")
+	mono := filepath.Join(t.TempDir(), "mono")
+	gitDo(t, filepath.Dir(mono), "clone", "-q", "--no-checkout", "--filter=tree:0", "file://"+src, mono)
+	for _, k := range []string{"core.sparseCheckout", "core.sparseCheckoutCone", "index.sparse"} {
+		gitDo(t, mono, "config", k, "true")
+	}
+	for _, f := range []string{"index", "info/sparse-checkout"} {
+		b, err := os.ReadFile(filepath.Join(src, ".git", filepath.FromSlash(f)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(mono, ".git", filepath.FromSlash(f)), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The trees on the folder's path, and the blob of b/c/.gitignore, as a
+	// git status in b/c/d would have fetched them; b/x's tree stays out.
+	for _, rev := range []string{"HEAD:b", "HEAD:b/c", "HEAD:b/c/d", "HEAD:b/c/.gitignore"} {
+		typ, err := gitCmd("-C", src, "cat-file", "-t", rev).Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := gitCmd("-C", src, "cat-file", strings.TrimSpace(string(typ)), rev).Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := gitCmd("-C", mono, "hash-object", "-w", "-t", strings.TrimSpace(string(typ)), "--stdin")
+		w.Stdin = bytes.NewReader(body)
+		if out, err := w.CombinedOutput(); err != nil {
+			t.Fatalf("hash-object: %v %s", err, out)
+		}
+	}
+	fixture(t, mono, map[string]string{"a/a.py": "a\n", "b/c/d/f.py": "f\n"})
+	if !missingObject(t, mono, src, "HEAD:b/x") || missingObject(t, mono, src, "HEAD:b/c/d") {
+		t.Fatal("the clone does not lack b/x's tree alone")
+	}
+	folder := filepath.Join(mono, "b", "c", "d")
+	if !readsSparseIndex(t) {
+		openRefused(t, folder)
+		return
+	}
+	b, s := open(t, Copy, folder)
+	// git's own word, asked only now: git in the clone fetches what it
+	// lacks, b/x's tree too.
+	wantIgnored(t, folder, map[string]bool{"k.gen": true})
+	got := changedBy(t, b, s, "t1", map[string]string{"n.py": "n", "k.gen": "k"})
+	if want := []string{"n.py"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("changeset: %v, want %v", got, want)
+	}
+}
+
+// Asking git's version makes no folder where the process runs: an empty
+// Space's private-repo arguments made .isolation/no-work there.
+func TestGitVersionMakesNoFolder(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	gitVersions.Clear()
+	privateGitAtLeast(t.Context(), 2, 35)
+	(&Space{}).privateGitAtLeast(t.Context(), 2, 35)
+	if des, err := os.ReadDir(dir); err != nil || len(des) != 0 {
+		t.Fatalf("the process's folder holds %v (%v)", des, err)
 	}
 }

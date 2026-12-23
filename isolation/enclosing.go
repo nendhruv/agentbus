@@ -753,9 +753,11 @@ func (w *gitWork) repoAbove(ctx context.Context, dir string, e *enclosing) (map[
 // enclosedTracked is what the index r reads tracks under the folder prefix,
 // by path from the folder, the folder's path compared as git compares it by
 // the repo's config, and the index's entries it kept: those and the
-// skip-worktree .gitignore files. Each sparse folder entry on the folder's
-// path is read whole, a missing tree refused; so is a sparse index an older
-// git cannot read whole.
+// skip-worktree .gitignore files. Of each sparse folder entry on the
+// folder's path, only the trees on that path and under the folder are read,
+// a missing one refused; a sibling's tree is never asked for, so one a
+// partial clone lacks refuses nothing. So is a sparse index an older git
+// cannot read whole refused.
 // Only exit codes count: what git writes on its error stream is not read,
 // since a git program can write there on success (Apple's git shim writes
 // when it cannot cache, in a wall; Codex's review, 2026-12-13).

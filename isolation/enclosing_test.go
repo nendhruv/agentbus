@@ -292,7 +292,7 @@ func sparseCone(t testing.TB, mono, dir string) {
 // unexpanded (ls-files --sparse, git 2.35). An older git's copy refuses
 // a repo whose index can be sparse (errIndex), never reads part of it.
 func readsSparseIndex(t *testing.T) bool {
-	return (&Space{}).privateGitAtLeast(t.Context(), 2, 35)
+	return privateGitAtLeast(t.Context(), 2, 35)
 }
 
 // openRefused fails the test unless a Copy session on folder is refused

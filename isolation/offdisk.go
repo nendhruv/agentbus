@@ -136,21 +136,31 @@ func (r *indexReader) command(args ...string) *exec.Cmd {
 }
 
 // batch reads the objects oids by one git cat-file --batch kept open,
-// all asked before the first answer is read: each one's type and content,
-// or ok false when the objects lack it.
-func (r *indexReader) batch(oids []string) ([]catAnswer, error) {
+// all asked before the first answer is read, and hands each answer to each
+// as it is read, in order: its type and content, or ok false when the
+// objects lack it. The content is valid only during the call. An error
+// each returns ends the batch and is returned as it is.
+func (r *indexReader) batch(oids []string, each func(i int, a catAnswer) error) error {
 	if r.cat == nil {
 		c, err := startCatFile(r.command("cat-file", "--batch"))
 		if err != nil {
-			return nil, gitOr(r.ctx, errIndex)
+			return gitOr(r.ctx, errIndex)
 		}
 		r.cat = c
 	}
-	got, err := r.cat.getAll(oids)
-	if err != nil {
-		return nil, gitOr(r.ctx, errIndex)
+	var stop error
+	err := r.cat.getAll(oids, func(i int, a catAnswer) error {
+		stop = each(i, a)
+		return stop
+	})
+	switch {
+	case err == nil:
+		return nil
+	case stop != nil:
+		return stop
+	default:
+		return gitOr(r.ctx, errIndex)
 	}
-	return got, nil
 }
 
 // read lists the index. A sparse index (sparseIndexFile) is read unexpanded
@@ -230,7 +240,7 @@ func (r *indexReader) read(keep func(p string, skip bool) bool, want func(dir st
 	if err := cmd.Wait(); err != nil {
 		return nil, gitOr(r.ctx, errIndex)
 	}
-	return r.walk(entries, roots, keep, onDisk)
+	return r.walk(entries, roots, keep, want, onDisk)
 }
 
 // treeToRead is a tree to read at dir, as w says.
@@ -241,32 +251,31 @@ type treeToRead struct {
 
 // walk adds to entries the files under the trees roots that keep takes, all
 // of them skip-worktree, reading the trees of every root one level at a
-// time, each level by one batch of cat-file.
-func (r *indexReader) walk(entries []indexEntry, roots []treeToRead, keep func(string, bool) bool, onDisk func(string) bool) ([]indexEntry, error) {
+// time, each level by one batch of cat-file. Each tree is parsed as its
+// answer is read, and only what keep takes and the trees of the next level
+// are held. A tree below is followed only where want, asked of its folder,
+// says to read it, under the mode its root was read in.
+func (r *indexReader) walk(entries []indexEntry, roots []treeToRead, keep func(string, bool) bool, want func(string) treeWant, onDisk func(string) bool) ([]indexEntry, error) {
 	level := roots
 	for len(level) > 0 {
 		oids := make([]string, len(level))
 		for i, t := range level {
 			oids[i] = t.oid
 		}
-		got, err := r.batch(oids)
-		if err != nil {
-			return nil, err
-		}
 		var next []treeToRead
-		for i, t := range level {
-			a := got[i]
+		err := r.batch(oids, func(i int, a catAnswer) error {
+			t := level[i]
 			if !a.ok {
 				switch {
 				case t.w == treeAll:
-					return nil, errIndex
+					return errIndex
 				case onDisk(t.dir):
-					return nil, errIgnoreMissing
+					return errIgnoreMissing
 				}
-				continue // not on disk: nothing kept under it
+				return nil // not on disk: nothing kept under it
 			}
 			if a.typ != "tree" {
-				return nil, errIndex
+				return errIndex
 			}
 			// Entries of "<mode> <name>\0<object>", the object in binary.
 			body := a.body
@@ -274,18 +283,24 @@ func (r *indexReader) walk(entries []indexEntry, roots []treeToRead, keep func(s
 				sp := bytes.IndexByte(body, ' ')
 				nul := bytes.IndexByte(body, 0)
 				if sp < 0 || nul < sp || nul+1+r.hash > len(body) {
-					return nil, errIndex
+					return errIndex
 				}
-				mode, name := string(body[:sp]), string(body[sp+1:nul])
-				obj := hex.EncodeToString(body[nul+1 : nul+1+r.hash])
+				mode, name := body[:sp], body[sp+1:nul]
+				obj := body[nul+1 : nul+1+r.hash]
 				body = body[nul+1+r.hash:]
-				p := t.dir + "/" + name
-				if mode == "40000" {
-					next = append(next, treeToRead{p, obj, t.w})
+				p := t.dir + "/" + string(name)
+				if string(mode) == "40000" {
+					if want(p) != treeNone {
+						next = append(next, treeToRead{p, hex.EncodeToString(obj), t.w})
+					}
 				} else if keep(p, true) {
-					entries = append(entries, indexEntry{path: p, object: obj, skip: true})
+					entries = append(entries, indexEntry{path: p, object: hex.EncodeToString(obj), skip: true})
 				}
 			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
 		level = next
 	}
@@ -299,6 +314,7 @@ type catFile struct {
 	cmd *exec.Cmd
 	in  io.WriteCloser
 	out *bufio.Reader
+	buf []byte // the last answer's content, reused for the next
 }
 
 // catAnswer is git's answer for one object.
@@ -324,8 +340,10 @@ func startCatFile(cmd *exec.Cmd) (*catFile, error) {
 }
 
 // getAll asks every one of oids, written while the answers are read, so
-// neither pipe fills.
-func (c *catFile) getAll(oids []string) ([]catAnswer, error) {
+// neither pipe fills, and hands each answer to each as it is read. Its
+// content is reused for the next answer, so each keeps a copy of what it
+// holds on to.
+func (c *catFile) getAll(oids []string, each func(i int, a catAnswer) error) error {
 	written := make(chan error, 1)
 	go func() {
 		var b strings.Builder
@@ -336,23 +354,21 @@ func (c *catFile) getAll(oids []string) ([]catAnswer, error) {
 		_, err := io.WriteString(c.in, b.String())
 		written <- err
 	}()
-	got := make([]catAnswer, len(oids))
 	for i, oid := range oids {
 		a, err := c.answer(oid)
+		if err == nil {
+			err = each(i, a)
+		}
 		if err != nil {
 			// Its answers are no longer read: a git left writing them would
 			// never end, and close would wait for it.
 			c.cmd.Process.Kill()
 			c.in.Close() // the writer, if stuck, ends
 			<-written
-			return nil, err
+			return err
 		}
-		got[i] = a
 	}
-	if err := <-written; err != nil {
-		return nil, err
-	}
-	return got, nil
+	return <-written
 }
 
 func (c *catFile) answer(oid string) (catAnswer, error) {
@@ -371,7 +387,10 @@ func (c *catFile) answer(oid string) (catAnswer, error) {
 	if err != nil || n < 0 {
 		return catAnswer{}, errIndex
 	}
-	b := make([]byte, n+1) // the content, then a newline
+	if cap(c.buf) < n+1 {
+		c.buf = make([]byte, n+1)
+	}
+	b := c.buf[:n+1] // the content, then a newline
 	if _, err := io.ReadFull(c.out, b); err != nil {
 		return catAnswer{}, err
 	}
@@ -453,24 +472,24 @@ func offDiskIgnores(r *indexReader, entries []indexEntry, top, prefix string, cf
 	for i, w := range wants {
 		oids[i] = w.object
 	}
-	got, err := r.batch(oids)
-	if err != nil {
-		return offDiskRead{}, err
-	}
-	for i, w := range wants {
-		a := got[i]
+	err := r.batch(oids, func(i int, a catAnswer) error {
+		w := wants[i]
 		switch {
 		case !a.ok && w.onDisk:
-			return offDiskRead{}, errIgnoreMissing
+			return errIgnoreMissing
 		case !a.ok:
-			continue // the limit: nothing kept (offdisk.go's header)
+			return nil // the limit: nothing kept (offdisk.go's header)
 		case a.typ != "blob":
-			return offDiskRead{}, errIndex
+			return errIndex
 		case w.above:
-			out.above[w.key] = a.body
+			out.above[w.key] = bytes.Clone(a.body)
 		default:
-			out.own[w.key] = a.body
+			out.own[w.key] = bytes.Clone(a.body)
 		}
+		return nil
+	})
+	if err != nil {
+		return offDiskRead{}, err
 	}
 	return out, nil
 }
@@ -527,8 +546,12 @@ type offDisk struct {
 	files map[string][]byte
 }
 
+// testOffDiskReads, in tests, counts the calls of readOffDisk.
+var testOffDiskReads atomic.Int64
+
 // readOffDisk is what keepOffDisk kept at dst, or nil.
 func readOffDisk(dst string) (*offDisk, error) {
+	testOffDiskReads.Add(1)
 	b, err := os.ReadFile(filepath.Join(dst, "offdisk.json"))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil

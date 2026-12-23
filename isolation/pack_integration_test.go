@@ -20,7 +20,7 @@ import (
 // Ubuntu 22.04 (2.34.1) does. TestStagingInAPackNeedsGit237 covers that path.
 func needsPacking(t *testing.T) {
 	t.Helper()
-	if !(&Space{}).privateGitAtLeast(context.Background(), 2, 37) {
+	if !privateGitAtLeast(context.Background(), 2, 37) {
 		t.Skip("the private git is older than 2.37: it stages loose objects")
 	}
 }

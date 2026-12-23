@@ -75,8 +75,10 @@ type gitWork struct {
 	up     func(dir string) (*enclosing, error)
 	frames map[string]*frame
 	// offDisk is the .gitignore files a top's repo holds off the disk, as
-	// kept by Open or an update (offdisk.go), or nil.
-	offDisk func(top string) (*offDisk, error)
+	// kept by Open or an update (offdisk.go), or nil; offDisks, what it read
+	// for each top, so each is read once (offDiskOf).
+	offDisk  func(top string) (*offDisk, error)
+	offDisks map[string]*offDisk
 	// rt is the tree when a turn writes it (the copy), nil for the person's
 	// folder. Then every file of it git's answer needs (a repo's git folder a
 	// turn made, a .gitignore, an excludes file) is read through rt and
@@ -489,6 +491,26 @@ func (w *gitWork) matching(ctx context.Context, sd string, rules, paths []string
 	return used, nil
 }
 
+// offDiskOf is what offDisk reads for the folder d when it is a top, read
+// once for each top in the gitWork's life: a walk asks once per level.
+func (w *gitWork) offDiskOf(d string) (*offDisk, error) {
+	if !w.tops[d] || w.offDisk == nil {
+		return nil, nil
+	}
+	if od, ok := w.offDisks[d]; ok {
+		return od, nil
+	}
+	od, err := w.offDisk(d)
+	if err != nil {
+		return nil, err
+	}
+	if w.offDisks == nil {
+		w.offDisks = map[string]*offDisk{}
+	}
+	w.offDisks[d] = od
+	return od, nil
+}
+
 // ignored asks each path's own repo, all of one repo's paths at once.
 func (w *gitWork) ignored(ctx context.Context, paths []string) (map[string]bool, error) {
 	groups := map[string][]string{}
@@ -519,12 +541,9 @@ func (w *gitWork) ignored(ctx context.Context, paths []string) (map[string]bool,
 		}
 		// At a top, a folder with none in the tree takes the one its
 		// repo's index holds off the disk, as git reads it (offdisk.go).
-		var od *offDisk
-		if w.tops[d] && w.offDisk != nil {
-			var err error
-			if od, err = w.offDisk(d); err != nil {
-				return nil, err
-			}
+		od, err := w.offDiskOf(d)
+		if err != nil {
+			return nil, err
 		}
 		copyOne := od.or(fromTree)
 		if fr == nil {
